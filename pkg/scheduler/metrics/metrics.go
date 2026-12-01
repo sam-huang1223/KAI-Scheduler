@@ -29,8 +29,8 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 
-	commonconstants "github.com/kai-scheduler/KAI-scheduler/pkg/common/constants"
 	"github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/utils"
+	commonconstants "github.com/kai-scheduler/api/constants"
 	enginev2alpha2 "github.com/kai-scheduler/api/scheduling/v2alpha2"
 )
 
@@ -167,7 +167,7 @@ func InitMetrics(namespace string) {
 		prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "total_preemption_attempts",
-			Help:      "Total preemption attempts in the cluster till now",
+			Help:      "Total preemptions started by the scheduler, counted once per preemption regardless of the number of victims",
 		},
 	)
 

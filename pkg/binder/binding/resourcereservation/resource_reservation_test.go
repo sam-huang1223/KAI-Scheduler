@@ -6,6 +6,7 @@ package resourcereservation
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -1286,13 +1287,9 @@ var _ = Describe("ResourceReservationService", func() {
 		It("should not allow GPU resources to be overridden by podResources", func() {
 			// This test ensures that even if podResources contains GPU configuration,
 			// it won't override the GPU resource value set by the service
-			rsc := &service{
-				namespace:           "kai-resource-reservation",
-				appLabelValue:       "kai-reservation",
-				serviceAccountName:  "kai-sa",
-				reservationPodImage: "test-image:latest",
-				kubeClient:          fake.NewClientBuilder().WithScheme(testScheme).Build(),
-				podResources: &v1.ResourceRequirements{
+			rsc := NewService(false, fake.NewClientBuilder().WithScheme(testScheme).Build(), "test-image:latest",
+				time.Minute, "kai-resource-reservation", "kai-sa", "kai-reservation", scalingPodsNamespace, "",
+				&v1.ResourceRequirements{
 					Requests: v1.ResourceList{
 						v1.ResourceCPU:              resource.MustParse("10m"),
 						constants.NvidiaGpuResource: resource.MustParse("999"), // This should be ignored
@@ -1301,9 +1298,7 @@ var _ = Describe("ResourceReservationService", func() {
 						v1.ResourceCPU:              resource.MustParse("100m"),
 						constants.NvidiaGpuResource: resource.MustParse("999"), // This should be ignored
 					},
-				},
-				scalingPodNamespace: scalingPodsNamespace,
-			}
+				}, nil, nil, false)
 
 			pod, err := rsc.createGPUReservationPod(context.TODO(), nil, "test-node", schedulingv1alpha2.FractionalGpuGroup{
 				ID:                 "test-gpu-group",
@@ -1323,6 +1318,39 @@ var _ = Describe("ResourceReservationService", func() {
 			gpuLimit := container.Resources.Limits[constants.NvidiaGpuResource]
 			Expect(gpuRequest.Value()).To(Equal(int64(1)), "GPU request should be 1, not overridden by podResources")
 			Expect(gpuLimit.Value()).To(Equal(int64(1)), "GPU limit should be 1, not overridden by podResources")
+		})
+
+		It("should not modify the configured podResources", func() {
+			// NewService removes the GPU resource from its own copy, once: the caller's configuration
+			// is left as passed, and creating reservation pods writes to neither.
+			configured := &v1.ResourceRequirements{
+				Requests: v1.ResourceList{
+					v1.ResourceCPU:              resource.MustParse("10m"),
+					constants.NvidiaGpuResource: resource.MustParse("999"),
+				},
+				Limits: v1.ResourceList{
+					v1.ResourceCPU:              resource.MustParse("100m"),
+					constants.NvidiaGpuResource: resource.MustParse("999"),
+				},
+			}
+			passed := configured.DeepCopy()
+			rsc := NewService(false, fake.NewClientBuilder().WithScheme(testScheme).Build(), "test-image:latest",
+				time.Minute, "kai-resource-reservation", "kai-sa", "kai-reservation", scalingPodsNamespace, "",
+				configured, nil, nil, false)
+			stripped := rsc.podResources.DeepCopy()
+
+			for _, id := range []string{"gpu-group-1", "gpu-group-2"} {
+				_, err := rsc.createGPUReservationPod(context.TODO(), nil, "test-node", schedulingv1alpha2.FractionalGpuGroup{
+					ID:                 id,
+					ComputeSharingMode: schedulingv1alpha2.GPUComputeSharingModeTimeSlicing,
+				})
+				Expect(err).To(BeNil())
+			}
+
+			Expect(configured).To(Equal(passed))
+			Expect(rsc.podResources).To(Equal(stripped))
+			Expect(rsc.podResources.Limits).NotTo(HaveKey(constants.NvidiaGpuResource))
+			Expect(rsc.podResources.Requests).NotTo(HaveKey(constants.NvidiaGpuResource))
 		})
 	})
 })
@@ -1413,6 +1441,79 @@ var _ = Describe("Race condition: reservation pod deleted during concurrent bind
 	)
 
 	Context("SyncForGpuGroup with stale cache - no fraction pods visible", func() {
+		failedRequest := func(backoffLimit *int32, failedAttempts int32) *schedulingv1alpha2.BindRequest {
+			return &schedulingv1alpha2.BindRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "bind-request-1", Namespace: "team-a"},
+				Spec: schedulingv1alpha2.BindRequestSpec{
+					PodName:           "fraction-pod-1",
+					SelectedNode:      nodeName,
+					SelectedGPUGroups: []string{gpuGroup},
+					BackoffLimit:      backoffLimit,
+				},
+				Status: schedulingv1alpha2.BindRequestStatus{
+					Phase:          schedulingv1alpha2.BindRequestPhaseFailed,
+					FailedAttempts: failedAttempts,
+				},
+			}
+		}
+		backoffLimit := int32(2)
+
+		DescribeTable("failed BindRequests preserve only needed reservations",
+			func(limit *int32, failedAttempts int32, preserveReservation bool) {
+				clientWithObjs := fake.NewClientBuilder().WithScheme(testScheme).
+					WithRuntimeObjects(reservationPod.DeepCopy(), failedRequest(limit, failedAttempts)).Build()
+				rsc := initializeTestService(clientWithObjs)
+
+				Expect(rsc.SyncForGpuGroup(context.Background(), gpuGroup)).To(Succeed())
+
+				pods := &v1.PodList{}
+				Expect(clientWithObjs.List(context.Background(), pods,
+					runtimeClient.InNamespace(resourceReservationNameSpace))).To(Succeed())
+				if preserveReservation {
+					Expect(pods.Items).To(HaveLen(1))
+					Expect(pods.Items[0].Name).To(Equal(reservationPod.Name))
+				} else {
+					Expect(pods.Items).To(BeEmpty())
+				}
+			},
+			Entry("failed request without a backoff limit", (*int32)(nil), int32(1), false),
+			Entry("failed request with a retry remaining", &backoffLimit, int32(1), true),
+			Entry("failed request at the backoff limit", &backoffLimit, int32(2), false),
+		)
+
+		It("should check a pending request after an exhausted request", func() {
+			exhaustedRequest := failedRequest(&backoffLimit, 2)
+			pendingRequest := exhaustedRequest.DeepCopy()
+			pendingRequest.Name = "bind-request-2"
+			pendingRequest.Spec.PodName = "fraction-pod-2"
+			pendingRequest.Status = schedulingv1alpha2.BindRequestStatus{Phase: schedulingv1alpha2.BindRequestPhasePending}
+			clientWithObjs := fake.NewClientBuilder().WithScheme(testScheme).
+				WithRuntimeObjects(reservationPod.DeepCopy(), exhaustedRequest, pendingRequest).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, c runtimeClient.WithWatch, list runtimeClient.ObjectList, opts ...runtimeClient.ListOption) error {
+						if err := c.List(ctx, list, opts...); err != nil {
+							return err
+						}
+						if requests, ok := list.(*schedulingv1alpha2.BindRequestList); ok {
+							// Force the terminal request first to exercise the continued search.
+							sort.Slice(requests.Items, func(i, j int) bool {
+								return requests.Items[i].Name < requests.Items[j].Name
+							})
+						}
+						return nil
+					},
+				}).Build()
+			rsc := initializeTestService(clientWithObjs)
+
+			Expect(rsc.SyncForGpuGroup(context.Background(), gpuGroup)).To(Succeed())
+
+			pods := &v1.PodList{}
+			Expect(clientWithObjs.List(context.Background(), pods,
+				runtimeClient.InNamespace(resourceReservationNameSpace))).To(Succeed())
+			Expect(pods.Items).To(HaveLen(1))
+			Expect(pods.Items[0].Name).To(Equal(reservationPod.Name))
+		})
+
 		It("should preserve reservation pod when an active BindRequest exists for the gpu group", func() {
 			activeBindRequest := &schedulingv1alpha2.BindRequest{
 				ObjectMeta: metav1.ObjectMeta{
@@ -1777,6 +1878,24 @@ var _ = Describe("Reservation pod duplicate gpu-group race", func() {
 			runtimeClient.MatchingLabels{constants.GPUGroup: raceGroup})).To(Succeed())
 		Expect(reservationPods.Items).To(HaveLen(1),
 			"a single gpu-group must map to exactly one reservation pod / physical GPU")
+	})
+})
+
+var _ = Describe("IsReservationPod", func() {
+	svc := &service{namespace: "reservation-ns"}
+	pod := func(namespace string, labels map[string]string) *v1.Pod {
+		return &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Labels: labels}}
+	}
+	gpuGroup := map[string]string{constants.GPUGroup: "group"}
+
+	It("matches a pod with a gpu-group label in the reservation namespace", func() {
+		Expect(svc.IsReservationPod(pod("reservation-ns", gpuGroup))).To(BeTrue())
+	})
+	It("rejects a pod in another namespace", func() {
+		Expect(svc.IsReservationPod(pod("default", gpuGroup))).To(BeFalse())
+	})
+	It("rejects a pod without a gpu-group label", func() {
+		Expect(svc.IsReservationPod(pod("reservation-ns", nil))).To(BeFalse())
 	})
 })
 
