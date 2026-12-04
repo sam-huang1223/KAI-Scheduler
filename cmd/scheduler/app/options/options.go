@@ -62,10 +62,12 @@ type ServerOption struct {
 	PyroscopeBlockProfilerRate        int
 	Verbosity                         int
 	MaxNumberConsolidationPreemptees  int
+	ConsolidationCooldown             time.Duration
 	DetailedFitErrors                 bool
 	UpdatePodEvictionCondition        bool
 	ScheduleCSIStorage                bool
 	UseSchedulingSignatures           bool
+	DeferredResizePreemption          bool
 	FullHierarchyFairness             bool
 	AllowConsolidatingReclaim         bool
 	NumOfStatusRecordingWorkers       int
@@ -118,12 +120,14 @@ func (s *ServerOption) AddFlags(fs *pflag.FlagSet) {
 	fs.IntVar(&s.Verbosity, "v", defaultVerbosityLevel, "Verbosity level")
 	fs.BoolVar(&s.JSONLog, "log-json", false, "Output logs without ANSI color codes for log aggregation platforms")
 	fs.IntVar(&s.MaxNumberConsolidationPreemptees, "max-consolidation-preemptees", defaultMaxConsolidationPreemptees, "Maximum number of consolidation preemptees. Defaults to 16")
+	fs.DurationVar(&s.ConsolidationCooldown, "consolidation-cooldown", 0, "Duration after a workload's last eviction before it may trigger consolidation. 0 disables the cooldown")
 	fs.IntVar(&s.QPS, "qps", 50, "Queries per second to the K8s API server")
 	fs.IntVar(&s.Burst, "burst", 300, "Burst to the K8s API server")
 	fs.BoolVar(&s.DetailedFitErrors, "detailed-fit-errors", defaultDetailedFitError, "Write detailed fit errors for every node on every podgroup")
 	fs.BoolVar(&s.UpdatePodEvictionCondition, "update-pod-eviction-condition", false, "Update pod eviction condition to reflect the pod's eviction status")
 	fs.BoolVar(&s.ScheduleCSIStorage, "schedule-csi-storage", false, "Enables advanced scheduling (preempt, reclaim) for csi storage objects")
 	fs.BoolVar(&s.UseSchedulingSignatures, "use-scheduling-signatures", true, "Use scheduling signatures to avoid duplicate scheduling attempts for identical jobs")
+	fs.BoolVar(&s.DeferredResizePreemption, "deferred-resize-preemption", false, "Preempt or reclaim on a pod's node to make room for an in-place resize the kubelet marked as Deferred")
 	fs.BoolVar(&s.FullHierarchyFairness, "full-hierarchy-fairness", true, "Fairness across project and department levels")
 	fs.BoolVar(&s.AllowConsolidatingReclaim, "allow-consolidating-reclaim", true, "Do not count pipelined pods towards 'reclaimed' resources")
 	fs.IntVar(&s.NumOfStatusRecordingWorkers, "num-of-status-recording-workers", defaultNumOfStatusRecordingWorkers, "specifies the max number of go routines spawned to update pod and podgroups conditions and events. Defaults to 5")

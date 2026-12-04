@@ -4,6 +4,8 @@
 package consolidation
 
 import (
+	"time"
+
 	"golang.org/x/exp/maps"
 
 	"github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/actions/common"
@@ -58,9 +60,19 @@ func (alloc *consolidationAction) Execute(ssn *framework.Session) {
 		jobsOrderByQueues.Len(), ssn.CountLeafQueues())
 
 	smallestFailedJobs := common.NewMinimalJobRepresentatives()
+	now := time.Now()
 
 	for !jobsOrderByQueues.IsEmpty() {
 		job := jobsOrderByQueues.PopNextJob()
+
+		if isWithinConsolidationCooldown(job, ssn.GetConsolidationCooldown(), now) {
+			log.InfraLogger.V(5).Do(func() {
+				log.InfraLogger.Infof(
+					"Skipping consolidation for job: <%v/%v> - evicted at %v, within the consolidation cooldown",
+					job.Namespace, job.Name, job.LastEvictionTimestamp.UTC().Format(time.RFC3339))
+			})
+			continue
+		}
 
 		if ssn.UseSchedulingSignatures() {
 			easier, otherJob := smallestFailedJobs.IsEasierToSchedule(job)
@@ -91,6 +103,14 @@ func (alloc *consolidationAction) Execute(ssn *framework.Session) {
 			smallestFailedJobs.UpdateRepresentative(job)
 		}
 	}
+}
+
+// isWithinConsolidationCooldown reports whether the job was evicted too recently to trigger consolidation.
+// Consolidation moves a victim by evicting it; its controller recreates the pod, which has no claim on the
+// planned placement and may stay pending. Letting that pod consolidate in turn evicts another workload, and
+// so on, without reducing the number of pending workloads.
+func isWithinConsolidationCooldown(job *podgroup_info.PodGroupInfo, cooldown time.Duration, now time.Time) bool {
+	return cooldown > 0 && job.LastEvictionTimestamp != nil && now.Before(job.LastEvictionTimestamp.Add(cooldown))
 }
 
 func attemptToConsolidateForPreemptor(
@@ -160,7 +180,7 @@ func allPodsReallocated(scenario api.ScenarioInfo) bool {
 }
 
 func buildConsolidationVictimsQueue(ssn *framework.Session, preemptor *podgroup_info.PodGroupInfo) *utils.JobsOrderByQueues {
-	filter := buildPreemptibleFilterFunc(preemptor, ssn.GetMaxNumberConsolidationPreemptees())
+	filter := buildPreemptibleFilterFunc(ssn, preemptor, ssn.GetMaxNumberConsolidationPreemptees())
 	return utils.GetVictimsQueue(ssn, filter)
 }
 
@@ -175,7 +195,7 @@ func getOrderedVictimsQueue(ssn *framework.Session, preemptor *podgroup_info.Pod
 	return utils.NewCachedVictimsQueueGenerator(
 		ssn,
 		func() map[common_info.PodGroupID]*podgroup_info.PodGroupInfo {
-			filter := buildPreemptibleFilterFunc(preemptor, maxPreempteesToTest)
+			filter := buildPreemptibleFilterFunc(ssn, preemptor, maxPreempteesToTest)
 			return utils.GetVictimCandidates(ssn, filter)
 		},
 		utils.JobsOrderInitOptions{
@@ -185,7 +205,7 @@ func getOrderedVictimsQueue(ssn *framework.Session, preemptor *podgroup_info.Pod
 	)
 }
 
-func buildPreemptibleFilterFunc(preemptor *podgroup_info.PodGroupInfo, maxPreempteesToTest int) func(*podgroup_info.PodGroupInfo) bool {
+func buildPreemptibleFilterFunc(ssn *framework.Session, preemptor *podgroup_info.PodGroupInfo, maxPreempteesToTest int) func(*podgroup_info.PodGroupInfo) bool {
 	preempteeJobsCounter := 0
 
 	return func(job *podgroup_info.PodGroupInfo) bool {
@@ -202,6 +222,10 @@ func buildPreemptibleFilterFunc(preemptor *podgroup_info.PodGroupInfo, maxPreemp
 		}
 
 		if job.GetActiveAllocatedTasksCount() == 0 {
+			return false
+		}
+
+		if !ssn.ConsolidationVictimFilter(preemptor, job) {
 			return false
 		}
 
